@@ -1,0 +1,1432 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no,maximum-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Sum Link</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;width:100%;height:100%;background:#070b18;overflow:hidden}
+  body{
+    touch-action:none;
+    -webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;
+    overscroll-behavior:none;
+  }
+  #stage{position:fixed;inset:0;display:block}
+  canvas{display:block;width:100%;height:100%;outline:none}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c" aria-label="Sum Link number puzzle game"></canvas></div>
+<script>
+(function () {
+  'use strict';
+
+  /* ==========================================================
+     SUM LINK  -  a mental-math chain puzzle
+     Single file. No external requests. No analytics.
+     ========================================================== */
+
+  function safe(fn, fallback) { try { return fn(); } catch (e) { return fallback; } }
+
+  /* ---------- optional YouTube Playables SDK bridge ----------
+     The SDK is injected by the host when running inside Playables.
+     Everything is optional-guarded so the game runs standalone too. */
+  var SDK = safe(function () {
+    return (typeof window.ytgame === 'object' && window.ytgame) ? window.ytgame : null;
+  }, null);
+
+  var sdkFirstFrameSent = false, sdkReadySent = false;
+
+  function sdkFirstFrame() {
+    if (sdkFirstFrameSent) return;
+    sdkFirstFrameSent = true;
+    safe(function () { SDK && SDK.game && SDK.game.firstFrameReady && SDK.game.firstFrameReady(); });
+  }
+  function sdkGameReady() {
+    if (sdkReadySent) return;
+    sdkReadySent = true;
+    safe(function () { SDK && SDK.game && SDK.game.gameReady && SDK.game.gameReady(); });
+  }
+
+  /* ---------- persistence ---------- */
+  var KEY = 'sumlink.v1';
+  var store = { best: 0, solved: 0, chain: 0, games: 0 };
+
+  function readStore() {
+    var raw = safe(function () { return window.localStorage.getItem(KEY); }, null);
+    if (!raw) return;
+    var o = safe(function () { return JSON.parse(raw); }, null);
+    if (o && typeof o === 'object') {
+      store.best = (+o.best) || 0;
+      store.solved = (+o.solved) || 0;
+      store.chain = (+o.chain) || 0;
+      store.games = (+o.games) || 0;
+    }
+  }
+  function writeStore() {
+    var s = JSON.stringify(store);
+    safe(function () { window.localStorage.setItem(KEY, s); });
+    safe(function () { SDK && SDK.game && SDK.game.saveData && SDK.game.saveData(s); });
+  }
+  readStore();
+
+  /* ---------- canvas ---------- */
+  var canvas = document.getElementById('c');
+  var ctx = canvas.getContext('2d', { alpha: false });
+  var view = { w: 0, h: 0, dpr: 1 };
+
+  function resize() {
+    var w = window.innerWidth || document.documentElement.clientWidth || 360;
+    var h = window.innerHeight || document.documentElement.clientHeight || 640;
+    var dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2.5));
+    view.w = w; view.h = h; view.dpr = dpr;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    computeLayout();
+  }
+
+  /* ---------- tiny math helpers ---------- */
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function rnd(n) { return Math.floor(Math.random() * n); }
+  function pick(arr) { return arr[rnd(arr.length)]; }
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+  function easeBack(t) {
+    var c = 1.70158 + 1;
+    return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2);
+  }
+
+  /* ---------- palette ---------- */
+  var INK = '#eaf1ff';
+  var DIM = 'rgba(234,241,255,0.55)';
+  var FAINT = 'rgba(234,241,255,0.14)';
+  var GOOD = '#7dffb2';
+  var BAD = '#ff7a93';
+  var GOLD = '#ffd36e';
+
+  function tileSkin(v) {
+    if (v < 0) return { a: '#ff8fa3', b: '#c02a4d', ink: '#2c0512' };
+    if (v <= 3) return { a: '#6ef0f0', b: '#1b8f9f', ink: '#042026' };
+    if (v <= 6) return { a: '#ffd97a', b: '#d98b1f', ink: '#2c1b02' };
+    return { a: '#bf9bff', b: '#6a3fd6', ink: '#180a33' };
+  }
+
+  function FONT(size, weight) {
+    return (weight || 700) + ' ' + Math.round(size) + 'px system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  }
+
+  /* ---------- drawing primitives ---------- */
+  function rr(x, y, w, h, r) {
+    r = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.arcTo(x + w, y, x + w, y + r, r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.arcTo(x + w, y + h, x + w - r, y + h, r);
+    ctx.lineTo(x + r, y + h);
+    ctx.arcTo(x, y + h, x, y + h - r, r);
+    ctx.lineTo(x, y + r);
+    ctx.arcTo(x, y, x + r, y, r);
+    ctx.closePath();
+  }
+  function text(str, x, y, size, color, align, weight) {
+    ctx.font = FONT(size, weight);
+    ctx.fillStyle = color;
+    ctx.textAlign = align || 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(str, x, y);
+  }
+
+  /* ==========================================================
+     GAME CONSTANTS
+     ========================================================== */
+  var COLS = 5, ROWS = 6;
+  var START_TIME = 60;
+  var TIME_PER_SOLVE = 3.0;
+  var TIME_PENALTY = 3.0;
+  var SOLVES_PER_LEVEL = 8;
+
+  /* ==========================================================
+     GAME STATE
+     ========================================================== */
+  var S = {
+    screen: 'menu',           // menu | play | over
+    paused: false,
+    muted: false,
+
+    grid: [],                 // grid[c][r] = tile | null
+    path: [],                 // [{c,r}]
+    target: 0,
+    score: 0,
+    time: START_TIME,
+    level: 1,
+    solves: 0,
+    combo: 0,
+    bestCombo: 0,
+    longest: 0,
+    runSolved: 0,
+
+    pointerDown: false,
+    idle: 0,
+    hint: null,
+
+    shake: 0,
+    flash: 0,
+    flashColor: BAD,
+    banner: null,             // {text, sub, t}
+    pops: [],                 // floating score text
+    parts: [],                // particles
+    ghosts: [],               // clearing tiles
+    pulse: 0,
+    t: 0
+  };
+
+  /* ---------- difficulty curves ---------- */
+  function maxLen() {
+    if (S.level <= 1) return 3;
+    if (S.level === 2) return 4;
+    if (S.level <= 4) return 5;
+    return 6;
+  }
+  function valueTop() { return S.level <= 1 ? 5 : (S.level === 2 ? 6 : (S.level <= 4 ? 8 : 9)); }
+  function negChance() { return S.level < 3 ? 0 : Math.min(0.04 + (S.level - 3) * 0.02, 0.14); }
+  function targetRange() {
+    var lo = 4 + S.level * 2;
+    var hi = 10 + S.level * 4;
+    return { lo: lo, hi: Math.min(hi, 46) };
+  }
+
+  /* ==========================================================
+     GRID
+     ========================================================== */
+  function newValue() {
+    if (Math.random() < negChance()) return -(1 + rnd(4));
+    return 1 + rnd(valueTop());
+  }
+  function newTile(v, drop) {
+    return { v: v, oy: drop || 0, s: drop ? 0.4 : 1, born: S.t };
+  }
+  function buildGrid() {
+    S.grid = [];
+    for (var c = 0; c < COLS; c++) {
+      S.grid[c] = [];
+      for (var r = 0; r < ROWS; r++) S.grid[c][r] = newTile(newValue(), 0);
+    }
+  }
+  function at(c, r) {
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return null;
+    return S.grid[c][r];
+  }
+  function boardHasNeg() {
+    for (var c = 0; c < COLS; c++) for (var r = 0; r < ROWS; r++) {
+      var t = S.grid[c][r];
+      if (t && t.v < 0) return true;
+    }
+    return false;
+  }
+  function adjacent(a, b) {
+    var dc = Math.abs(a.c - b.c), dr = Math.abs(a.r - b.r);
+    return (dc | dr) !== 0 && dc <= 1 && dr <= 1;
+  }
+
+  /* ---------- random walk used for target generation ---------- */
+  var NEI = [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]];
+
+  function randomWalk(len) {
+    var c = rnd(COLS), r = rnd(ROWS);
+    if (!at(c, r)) return null;
+    var seen = {}, path = [{ c: c, r: r }];
+    seen[c + ',' + r] = 1;
+    for (var i = 1; i < len; i++) {
+      var opts = [];
+      for (var k = 0; k < NEI.length; k++) {
+        var nc = path[path.length - 1].c + NEI[k][0];
+        var nr = path[path.length - 1].r + NEI[k][1];
+        if (at(nc, nr) && !seen[nc + ',' + nr]) opts.push({ c: nc, r: nr });
+      }
+      if (!opts.length) break;
+      var n = pick(opts);
+      seen[n.c + ',' + n.r] = 1;
+      path.push(n);
+    }
+    return path.length >= 2 ? path : null;
+  }
+  function sumOf(path) {
+    var s = 0;
+    for (var i = 0; i < path.length; i++) {
+      var t = at(path[i].c, path[i].r);
+      if (!t) return null;
+      s += t.v;
+    }
+    return s;
+  }
+
+  /* Target is generated FROM the board, so it is always solvable. */
+  function newTarget() {
+    var range = targetRange(), ml = maxLen();
+    var fallback = null;
+    for (var i = 0; i < 260; i++) {
+      var len = 2 + rnd(ml - 1);
+      var p = randomWalk(len);
+      if (!p || p.length < 2) continue;
+      var s = sumOf(p);
+      if (s === null || s < 3) continue;
+      if (fallback === null) fallback = s;
+      if (s >= range.lo && s <= range.hi) { S.target = s; return; }
+    }
+    S.target = fallback !== null ? fallback : 6;
+  }
+
+  /* ---------- solver, used only for the gentle hint ---------- */
+  function findSolution() {
+    var ml = maxLen(), budget = 45000, found = null;
+    var neg = boardHasNeg();
+
+    function walk(path, sum) {
+      if (budget-- <= 0 || found) return;
+      if (sum === S.target && path.length >= 2) { found = path.slice(); return; }
+      if (path.length >= ml) return;
+      if (!neg && sum > S.target) return;
+      var last = path[path.length - 1];
+      for (var k = 0; k < NEI.length; k++) {
+        var nc = last.c + NEI[k][0], nr = last.r + NEI[k][1];
+        var t = at(nc, nr);
+        if (!t) continue;
+        var dup = false;
+        for (var i = 0; i < path.length; i++) if (path[i].c === nc && path[i].r === nr) { dup = true; break; }
+        if (dup) continue;
+        path.push({ c: nc, r: nr });
+        walk(path, sum + t.v);
+        path.pop();
+        if (found) return;
+      }
+    }
+
+    var starts = [];
+    for (var c = 0; c < COLS; c++) for (var r = 0; r < ROWS; r++) starts.push({ c: c, r: r });
+    for (var i = starts.length - 1; i > 0; i--) { var j = rnd(i + 1); var tmp = starts[i]; starts[i] = starts[j]; starts[j] = tmp; }
+    for (var s = 0; s < starts.length && !found; s++) {
+      var st = at(starts[s].c, starts[s].r);
+      if (!st) continue;
+      walk([starts[s]], st.v);
+    }
+    return found;
+  }
+
+  /* ==========================================================
+     LAYOUT
+     ========================================================== */
+  var L = {
+    mode: 'portrait',
+    pad: 12,
+    panel: { x: 0, y: 0, w: 0, h: 0 },
+    board: { x: 0, y: 0, w: 0, h: 0 },
+    cell: 40,
+    gx: 0, gy: 0,
+    btnMute: { x: 0, y: 0, w: 0, h: 0 },
+    btnPause: { x: 0, y: 0, w: 0, h: 0 },
+    hudScale: 1
+  };
+
+  function computeLayout() {
+    var w = view.w, h = view.h;
+    var pad = clamp(Math.min(w, h) * 0.035, 8, 22);
+    L.pad = pad;
+    var wide = (w / h) > 1.25;
+    L.mode = wide ? 'landscape' : 'portrait';
+
+    if (wide) {
+      var pw = clamp(w * 0.33, 190, 330);
+      L.panel = { x: pad, y: pad, w: pw, h: h - pad * 2 };
+      L.board = { x: pad * 2 + pw, y: pad, w: w - pw - pad * 3, h: h - pad * 2 };
+    } else {
+      var ph = clamp(h * 0.28, 158, 290);
+      L.panel = { x: pad, y: pad, w: w - pad * 2, h: ph };
+      L.board = { x: pad, y: pad * 2 + ph, w: w - pad * 2, h: h - ph - pad * 3 };
+    }
+
+    var cell = Math.min(L.board.w / COLS, L.board.h / ROWS);
+    L.cell = cell;
+    L.gx = L.board.x + (L.board.w - cell * COLS) / 2;
+    L.gy = L.board.y + (L.board.h - cell * ROWS) / 2;
+
+    var bs = clamp(Math.min(w, h) * 0.085, 30, 46);
+    L.btnMute = { x: L.panel.x + L.panel.w - bs, y: L.panel.y, w: bs, h: bs };
+    L.btnPause = { x: L.panel.x + L.panel.w - bs * 2 - 8, y: L.panel.y, w: bs, h: bs };
+    // scale the HUD against the panel it has to fit inside, not the whole viewport,
+    // so a short panel (square aspect) never squeezes the target card
+    L.hudScale = wide
+      ? clamp(L.panel.w / 240, 0.7, 1.4)
+      : clamp(L.panel.h / 195, 0.7, 1.4);
+  }
+
+  function cellCenter(c, r) {
+    var t = at(c, r);
+    var oy = t ? t.oy : 0;
+    return {
+      x: L.gx + c * L.cell + L.cell / 2,
+      y: L.gy + (r - oy) * L.cell + L.cell / 2
+    };
+  }
+  /* Hit-test against where a tile is actually DRAWN, not its settled slot:
+     while tiles are dropping in, the player must hit what they can see. */
+  function hitCell(x, y) {
+    var c = Math.floor((x - L.gx) / L.cell);
+    if (c < 0 || c >= COLS) return null;
+    // keep a small dead zone at tile edges so drags feel deliberate
+    var cx = L.gx + c * L.cell + L.cell / 2;
+    if (Math.abs(x - cx) > L.cell * 0.47) return null;
+
+    var bestR = -1, bestD = Infinity;
+    for (var r = 0; r < ROWS; r++) {
+      var t = S.grid[c][r];
+      if (!t) continue;
+      var cy = L.gy + (r - t.oy) * L.cell + L.cell / 2;
+      var d = Math.abs(y - cy);
+      if (d < bestD) { bestD = d; bestR = r; }
+    }
+    if (bestR < 0 || bestD > L.cell * 0.47) return null;
+    return { c: c, r: bestR };
+  }
+  function inRect(x, y, r) {
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+  }
+
+  /* ==========================================================
+     AUDIO  (synthesised, no files)
+     ========================================================== */
+  var AC = null;
+  function audio() {
+    if (AC) return AC;
+    var Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    AC = safe(function () { return new Ctor(); }, null);
+    return AC;
+  }
+  function beep(freq, dur, type, gain) {
+    if (S.muted) return;
+    var ac = audio();
+    if (!ac) return;
+    safe(function () {
+      if (ac.state === 'suspended') ac.resume();
+      var o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'sine';
+      o.frequency.value = freq;
+      g.gain.setValueAtTime(0.0001, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(gain || 0.12, ac.currentTime + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+      o.connect(g); g.connect(ac.destination);
+      o.start(); o.stop(ac.currentTime + dur + 0.02);
+    });
+  }
+  function sfxTap(n) { beep(300 + n * 70, 0.09, 'triangle', 0.09); }
+  function sfxSolve(n) {
+    var base = 420;
+    for (var i = 0; i < 3; i++) {
+      (function (i) {
+        setTimeout(function () { beep(base * Math.pow(1.26, i + Math.min(n, 4) * 0.4), 0.17, 'triangle', 0.1); }, i * 55);
+      })(i);
+    }
+  }
+  function sfxBust() { beep(150, 0.22, 'sawtooth', 0.08); setTimeout(function () { beep(104, 0.26, 'sawtooth', 0.07); }, 70); }
+  function sfxLevel() {
+    [523, 659, 784, 1046].forEach(function (f, i) {
+      setTimeout(function () { beep(f, 0.18, 'triangle', 0.1); }, i * 70);
+    });
+  }
+  function sfxOver() {
+    [392, 330, 262].forEach(function (f, i) {
+      setTimeout(function () { beep(f, 0.3, 'sine', 0.09); }, i * 150);
+    });
+  }
+
+  /* ==========================================================
+     EFFECTS
+     ========================================================== */
+  function burst(x, y, color, n) {
+    for (var i = 0; i < n; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var sp = 60 + Math.random() * 230;
+      S.parts.push({
+        x: x, y: y,
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40,
+        life: 0.45 + Math.random() * 0.5, max: 0.95,
+        size: 2 + Math.random() * 4,
+        color: color
+      });
+    }
+    if (S.parts.length > 420) S.parts.splice(0, S.parts.length - 420);
+  }
+  function popText(x, y, str, color, size) {
+    S.pops.push({ x: x, y: y, str: str, color: color, size: size || 20, t: 0 });
+  }
+  function banner(txt, sub) { S.banner = { text: txt, sub: sub || '', t: 0 }; }
+
+  /* ==========================================================
+     CORE ACTIONS
+     ========================================================== */
+  function startGame() {
+    S.screen = 'play';
+    S.paused = false;
+    S.score = 0;
+    S.time = START_TIME;
+    S.level = 1;
+    S.solves = 0;
+    S.combo = 0;
+    S.bestCombo = 0;
+    S.longest = 0;
+    S.runSolved = 0;
+    S.path = [];
+    S.hint = null;
+    S.idle = 0;
+    S.parts = [];
+    S.pops = [];
+    S.ghosts = [];
+    buildGrid();
+    newTarget();
+    banner('GO', 'link numbers to make ' + S.target);
+  }
+
+  function pathSum() {
+    var s = 0;
+    for (var i = 0; i < S.path.length; i++) {
+      var t = at(S.path[i].c, S.path[i].r);
+      if (t) s += t.v;
+    }
+    return s;
+  }
+
+  function tryExtend(cell) {
+    if (S.screen !== 'play' || S.paused) return;
+    var i, n = S.path.length;
+
+    // tapping a tile already in the path trims back to it
+    for (i = 0; i < n; i++) {
+      if (S.path[i].c === cell.c && S.path[i].r === cell.r) {
+        if (i === n - 1 && n >= 1) {
+          S.path.length = Math.max(0, n - 1);
+        } else {
+          S.path.length = i + 1;
+        }
+        S.idle = 0; S.hint = null;
+        sfxTap(S.path.length);
+        evaluate();
+        return;
+      }
+    }
+
+    if (n === 0) {
+      S.path.push(cell);
+      S.idle = 0; S.hint = null;
+      sfxTap(1);
+      evaluate();
+      return;
+    }
+
+    var last = S.path[n - 1];
+    if (adjacent(last, cell)) {
+      if (n >= maxLen()) { S.flash = 0.25; S.flashColor = GOLD; return; }
+      S.path.push(cell);
+      S.idle = 0; S.hint = null;
+      sfxTap(S.path.length);
+      evaluate();
+    } else if (!S.pointerDown) {
+      S.path = [cell];
+      S.idle = 0; S.hint = null;
+      sfxTap(1);
+      evaluate();
+    }
+  }
+
+  function evaluate() {
+    if (!S.path.length) return;
+    var s = pathSum();
+    if (s === S.target && S.path.length >= 2) { solve(); return; }
+    // picking a single tile is never a commitment, so it can never cost time
+    if (s > S.target && S.path.length >= 2) {
+      if (!boardHasNeg() || S.path.length >= maxLen()) bust();
+    }
+  }
+
+  function solve() {
+    var len = S.path.length;
+    var mult = 1 + Math.min(S.combo, 20) * 0.12;
+    var gain = Math.round((S.target * 10 + (len - 1) * 30) * mult);
+
+    S.score += gain;
+    S.combo += 1;
+    S.solves += 1;
+    S.runSolved += 1;
+    S.bestCombo = Math.max(S.bestCombo, S.combo);
+    S.longest = Math.max(S.longest, len);
+    S.time = Math.min(S.time + TIME_PER_SOLVE + (len >= 4 ? 1 : 0), 99);
+
+    var mid = cellCenter(S.path[(len - 1) >> 1].c, S.path[(len - 1) >> 1].r);
+    popText(mid.x, mid.y - L.cell * 0.4, '+' + gain, GOOD, L.cell * 0.34);
+    if (S.combo >= 2) popText(mid.x, mid.y + L.cell * 0.1, 'x' + S.combo + ' chain', GOLD, L.cell * 0.22);
+
+    for (var i = 0; i < len; i++) {
+      var p = S.path[i], t = at(p.c, p.r);
+      if (!t) continue;
+      var cc = cellCenter(p.c, p.r);
+      S.ghosts.push({ x: cc.x, y: cc.y, v: t.v, t: 0 });
+      burst(cc.x, cc.y, tileSkin(t.v).a, 9);
+      S.grid[p.c][p.r] = null;
+    }
+
+    S.path = [];
+    S.shake = Math.min(0.22 + len * 0.02, 0.4);
+    S.flash = 0.3; S.flashColor = GOOD;
+    sfxSolve(len);
+
+    collapse();
+
+    if (S.solves % SOLVES_PER_LEVEL === 0) {
+      S.level += 1;
+      banner('LEVEL ' + S.level, levelNote());
+      S.time = Math.min(S.time + 4, 99);
+      sfxLevel();
+    }
+    newTarget();
+    S.idle = 0;
+    S.hint = null;
+
+    store.solved += 1;
+    store.chain = Math.max(store.chain, len);
+  }
+
+  function levelNote() {
+    if (S.level === 2) return 'chains up to 4 tiles';
+    if (S.level === 3) return 'minus tiles appear - use them to subtract';
+    if (S.level === 4) return 'bigger targets';
+    if (S.level === 5) return 'chains up to 6 tiles';
+    return 'numbers reach ' + valueTop();
+  }
+
+  function bust() {
+    S.combo = 0;
+    S.time = Math.max(0, S.time - TIME_PENALTY);
+    S.shake = 0.35;
+    S.flash = 0.35; S.flashColor = BAD;
+    if (S.path.length) {
+      var p = S.path[S.path.length - 1];
+      var cc = cellCenter(p.c, p.r);
+      popText(cc.x, cc.y - L.cell * 0.35, '-' + TIME_PENALTY.toFixed(0) + 's', BAD, L.cell * 0.3);
+    }
+    S.path = [];
+    S.idle = 0;
+    sfxBust();
+  }
+
+  function collapse() {
+    for (var c = 0; c < COLS; c++) {
+      // read the surviving column bottom-up, remembering where each tile was
+      var stack = [];
+      for (var r = ROWS - 1; r >= 0; r--) {
+        var t = S.grid[c][r];
+        if (t) stack.push({ tile: t, from: r });
+      }
+      for (var r2 = ROWS - 1, i = 0; r2 >= 0; r2--, i++) {
+        if (i < stack.length) {
+          var e = stack[i];
+          if (e.from !== r2) e.tile.oy += (r2 - e.from);
+          S.grid[c][r2] = e.tile;
+        } else {
+          // empty rows are at the top: drop the new tile in from just above the board
+          S.grid[c][r2] = newTile(newValue(), r2 + 1.25);
+        }
+      }
+    }
+  }
+
+  function gameOver() {
+    S.screen = 'over';
+    S.path = [];
+    S.banner = null;
+    S.overHold = 0;
+    store.games += 1;
+    if (S.score > store.best) store.best = S.score;
+    writeStore();
+    sfxOver();
+  }
+
+  function togglePause(force) {
+    if (S.screen !== 'play') return;
+    S.paused = (typeof force === 'boolean') ? force : !S.paused;
+  }
+  function setMute(m) {
+    S.muted = m;
+    if (m && AC) safe(function () { AC.suspend(); });
+    if (!m && AC) safe(function () { AC.resume(); });
+  }
+
+  /* ==========================================================
+     INPUT
+     ========================================================== */
+  function pos(e) {
+    var r = canvas.getBoundingClientRect();
+    var p = (e.touches && e.touches[0]) ? e.touches[0] : e;
+    return { x: p.clientX - r.left, y: p.clientY - r.top };
+  }
+
+  function onDown(e) {
+    e.preventDefault();
+    var p = pos(e);
+    safe(function () { var ac = audio(); if (ac && ac.state === 'suspended' && !S.muted) ac.resume(); });
+
+    if (inRect(p.x, p.y, L.btnMute)) { setMute(!S.muted); return; }
+    if (S.screen === 'play' && inRect(p.x, p.y, L.btnPause)) { togglePause(); return; }
+
+    if (S.screen === 'menu') { startGame(); return; }
+    if (S.screen === 'over') {
+      if (S.overHold > 0.35) startGame();
+      return;
+    }
+    if (S.paused) { S.paused = false; return; }
+
+    S.pointerDown = true;
+    var cell = hitCell(p.x, p.y);
+    if (cell) tryExtend(cell);
+  }
+
+  function onMove(e) {
+    if (!S.pointerDown || S.screen !== 'play' || S.paused) return;
+    e.preventDefault();
+    var p = pos(e);
+    var cell = hitCell(p.x, p.y);
+    if (cell) tryExtend(cell);
+  }
+
+  function onUp(e) {
+    S.pointerDown = false;
+  }
+
+  canvas.addEventListener('pointerdown', onDown, { passive: false });
+  canvas.addEventListener('pointermove', onMove, { passive: false });
+  window.addEventListener('pointerup', onUp, { passive: true });
+  window.addEventListener('pointercancel', onUp, { passive: true });
+
+  // touch fallback for older webviews without Pointer Events
+  if (!window.PointerEvent) {
+    canvas.addEventListener('touchstart', onDown, { passive: false });
+    canvas.addEventListener('touchmove', onMove, { passive: false });
+    window.addEventListener('touchend', onUp, { passive: true });
+    canvas.addEventListener('mousedown', onDown, { passive: false });
+    canvas.addEventListener('mousemove', onMove, { passive: false });
+    window.addEventListener('mouseup', onUp, { passive: true });
+  }
+
+  /* keyboard: cursor + space, so desktop players are not stuck */
+  var kb = { c: 2, r: 3, on: false };
+  window.addEventListener('keydown', function (e) {
+    var k = e.key;
+    if (k === 'm' || k === 'M') { setMute(!S.muted); return; }
+    if (k === 'p' || k === 'P' || k === 'Escape') { togglePause(); return; }
+    if (S.screen === 'menu' || S.screen === 'over') {
+      if (k === ' ' || k === 'Enter') { e.preventDefault(); if (S.screen === 'menu' || S.overHold > 0.35) startGame(); }
+      return;
+    }
+    if (S.paused) { if (k === ' ' || k === 'Enter') S.paused = false; return; }
+
+    if (k === 'ArrowLeft') { kb.c = clamp(kb.c - 1, 0, COLS - 1); kb.on = true; e.preventDefault(); }
+    else if (k === 'ArrowRight') { kb.c = clamp(kb.c + 1, 0, COLS - 1); kb.on = true; e.preventDefault(); }
+    else if (k === 'ArrowUp') { kb.r = clamp(kb.r - 1, 0, ROWS - 1); kb.on = true; e.preventDefault(); }
+    else if (k === 'ArrowDown') { kb.r = clamp(kb.r + 1, 0, ROWS - 1); kb.on = true; e.preventDefault(); }
+    else if (k === ' ' || k === 'Enter') { kb.on = true; tryExtend({ c: kb.c, r: kb.r }); e.preventDefault(); }
+    else if (k === 'Backspace') { if (S.path.length) S.path.pop(); e.preventDefault(); }
+  });
+
+  /* ---------- platform pause / mute obligations ---------- */
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { togglePause(true); if (AC) safe(function () { AC.suspend(); }); }
+  });
+  window.addEventListener('blur', function () { togglePause(true); });
+  window.addEventListener('resize', resize);
+  window.addEventListener('orientationchange', function () { setTimeout(resize, 120); });
+
+  safe(function () {
+    if (!SDK || !SDK.system) return;
+    if (SDK.system.onPause) SDK.system.onPause(function () { togglePause(true); if (AC) safe(function () { AC.suspend(); }); });
+    if (SDK.system.onResume) SDK.system.onResume(function () { if (!S.muted && AC) safe(function () { AC.resume(); }); });
+    if (SDK.system.onAudioEnabledChange) SDK.system.onAudioEnabledChange(function (on) { setMute(!on); });
+    if (SDK.system.isAudioEnabled) setMute(!SDK.system.isAudioEnabled());
+  });
+
+  /* ==========================================================
+     UPDATE
+     ========================================================== */
+  S.overHold = 0;
+
+  function update(dt) {
+    S.t += dt;
+    S.pulse = (S.pulse + dt) % 10;
+    S.shake = Math.max(0, S.shake - dt * 1.6);
+    S.flash = Math.max(0, S.flash - dt * 2.2);
+
+    if (S.banner) { S.banner.t += dt; if (S.banner.t > 1.7) S.banner = null; }
+
+    var i;
+    for (i = S.pops.length - 1; i >= 0; i--) {
+      var p = S.pops[i];
+      p.t += dt; p.y -= dt * 46;
+      if (p.t > 1.1) S.pops.splice(i, 1);
+    }
+    for (i = S.parts.length - 1; i >= 0; i--) {
+      var q = S.parts[i];
+      q.life -= dt;
+      q.vy += dt * 520;
+      q.x += q.vx * dt; q.y += q.vy * dt;
+      if (q.life <= 0) S.parts.splice(i, 1);
+    }
+    for (i = S.ghosts.length - 1; i >= 0; i--) {
+      S.ghosts[i].t += dt;
+      if (S.ghosts[i].t > 0.32) S.ghosts.splice(i, 1);
+    }
+
+    // tile settle animation
+    for (var c = 0; c < COLS; c++) for (var r = 0; r < ROWS; r++) {
+      var t = S.grid[c] && S.grid[c][r];
+      if (!t) continue;
+      if (t.oy !== 0) {
+        t.oy = lerp(t.oy, 0, Math.min(1, dt * 13));
+        if (Math.abs(t.oy) < 0.004) t.oy = 0;
+      }
+      if (t.s < 1) t.s = Math.min(1, t.s + dt * 5);
+    }
+
+    if (S.screen === 'over') { S.overHold += dt; return; }
+    if (S.screen !== 'play' || S.paused) return;
+
+    S.time -= dt;
+    if (S.time <= 0) { S.time = 0; gameOver(); return; }
+
+    S.idle += dt;
+    if (S.idle > 6.5 && !S.path.length) {
+      if (!S.hint) S.hint = findSolution();
+    }
+  }
+
+  /* ==========================================================
+     RENDER
+     ========================================================== */
+  function drawBackground() {
+    var g = ctx.createLinearGradient(0, 0, view.w * 0.4, view.h);
+    g.addColorStop(0, '#0a1024');
+    g.addColorStop(0.55, '#070b18');
+    g.addColorStop(1, '#0c0a1c');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, view.w, view.h);
+
+    var rg = ctx.createRadialGradient(view.w * 0.5, view.h * 0.22, 0, view.w * 0.5, view.h * 0.22, Math.max(view.w, view.h) * 0.75);
+    rg.addColorStop(0, 'rgba(90,140,255,0.13)');
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = rg;
+    ctx.fillRect(0, 0, view.w, view.h);
+  }
+
+  function drawPanelCard(r) {
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.45)';
+    ctx.shadowBlur = 22;
+    ctx.shadowOffsetY = 6;
+    rr(r.x, r.y, r.w, r.h, Math.min(22, r.h * 0.2));
+    ctx.fillStyle = 'rgba(255,255,255,0.045)';
+    ctx.fill();
+    ctx.restore();
+    rr(r.x, r.y, r.w, r.h, Math.min(22, r.h * 0.2));
+    ctx.strokeStyle = 'rgba(255,255,255,0.09)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  function drawIconBtn(r, kind, active) {
+    rr(r.x, r.y, r.w, r.h, r.w * 0.3);
+    ctx.fillStyle = 'rgba(255,255,255,0.07)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    var cx = r.x + r.w / 2, cy = r.y + r.h / 2, s = r.w * 0.26;
+    ctx.strokeStyle = active ? INK : DIM;
+    ctx.fillStyle = active ? INK : DIM;
+    ctx.lineWidth = Math.max(1.8, r.w * 0.065);
+    ctx.lineCap = 'round';
+
+    if (kind === 'mute') {
+      ctx.beginPath();
+      ctx.moveTo(cx - s * 0.9, cy - s * 0.4);
+      ctx.lineTo(cx - s * 0.3, cy - s * 0.4);
+      ctx.lineTo(cx + s * 0.25, cy - s);
+      ctx.lineTo(cx + s * 0.25, cy + s);
+      ctx.lineTo(cx - s * 0.3, cy + s * 0.4);
+      ctx.lineTo(cx - s * 0.9, cy + s * 0.4);
+      ctx.closePath();
+      ctx.fill();
+      if (S.muted) {
+        ctx.beginPath();
+        ctx.moveTo(cx + s * 0.55, cy - s * 0.5);
+        ctx.lineTo(cx + s * 1.15, cy + s * 0.5);
+        ctx.moveTo(cx + s * 1.15, cy - s * 0.5);
+        ctx.lineTo(cx + s * 0.55, cy + s * 0.5);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(cx + s * 0.45, cy, s * 0.5, -0.9, 0.9);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(cx + s * 0.45, cy, s * 0.92, -0.9, 0.9);
+        ctx.stroke();
+      }
+    } else {
+      if (S.paused) {
+        ctx.beginPath();
+        ctx.moveTo(cx - s * 0.5, cy - s);
+        ctx.lineTo(cx + s * 0.8, cy);
+        ctx.lineTo(cx - s * 0.5, cy + s);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        rr(cx - s * 0.75, cy - s, s * 0.55, s * 2, s * 0.2); ctx.fill();
+        rr(cx + s * 0.2, cy - s, s * 0.55, s * 2, s * 0.2); ctx.fill();
+      }
+    }
+  }
+
+  function drawHUD() {
+    var r = L.panel;
+    drawPanelCard(r);
+
+    var hs = L.hudScale;
+    var ix = r.x + r.w * 0.06;
+    var iw = r.w - r.w * 0.12;
+    var y = r.y + Math.max(14, r.h * 0.11);
+
+    // score / best row
+    text('SCORE', ix, y, 10 * hs, DIM, 'left', 800);
+    text(String(S.score), ix, y + 17 * hs, 22 * hs, INK, 'left', 800);
+
+    var bestX = ix + iw;
+    if (L.mode === 'landscape') {
+      text('BEST', ix, y + 42 * hs, 10 * hs, DIM, 'left', 800);
+      text(String(Math.max(store.best, S.score)), ix, y + 59 * hs, 15 * hs, GOLD, 'left', 800);
+      y += 84 * hs;
+    } else {
+      var shift = L.btnPause.w * 2 + 16;
+      text('BEST', bestX - shift, y, 10 * hs, DIM, 'right', 800);
+      text(String(Math.max(store.best, S.score)), bestX - shift, y + 17 * hs, 15 * hs, GOLD, 'right', 800);
+      y += 36 * hs;
+    }
+
+    // timer bar
+    var barH = Math.max(7, 9 * hs);
+    var frac = clamp(S.time / START_TIME, 0, 1);
+    rr(ix, y, iw, barH, barH / 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fill();
+    var col = frac > 0.45 ? GOOD : (frac > 0.2 ? GOLD : BAD);
+    if (iw * frac > 1) {
+      rr(ix, y, Math.max(barH, iw * frac), barH, barH / 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+      if (frac < 0.25) {
+        ctx.save();
+        ctx.globalAlpha = 0.35 + Math.sin(S.t * 10) * 0.25;
+        rr(ix, y, Math.max(barH, iw * frac), barH, barH / 2);
+        ctx.fillStyle = '#fff';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    text(Math.ceil(S.time) + 's', ix + iw, y - 9 * hs, 10 * hs, DIM, 'right', 800);
+    y += barH + Math.max(12, 15 * hs);
+
+    // target card
+    var cardH = Math.max(56, Math.min(r.y + r.h - y - 8, 110 * hs));
+    var cardW = iw;
+    rr(ix, y, cardW, cardH, 16);
+    var tg = ctx.createLinearGradient(ix, y, ix, y + cardH);
+    tg.addColorStop(0, 'rgba(125,255,178,0.14)');
+    tg.addColorStop(1, 'rgba(125,255,178,0.03)');
+    ctx.fillStyle = tg;
+    ctx.fill();
+    rr(ix, y, cardW, cardH, 16);
+    ctx.strokeStyle = 'rgba(125,255,178,0.28)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    var sum = pathSum();
+    var live = S.path.length > 0;
+    var matched = live && sum === S.target;
+
+    text('MAKE', ix + cardW * 0.5, y + cardH * 0.24, 11 * hs, 'rgba(125,255,178,0.8)', 'center', 800);
+
+    var tSize = Math.min(cardH * 0.52, cardW * 0.4);
+    ctx.save();
+    var bump = 1 + (matched ? Math.sin(S.t * 14) * 0.05 : 0);
+    ctx.translate(ix + cardW * 0.5, y + cardH * 0.62);
+    ctx.scale(bump, bump);
+    text(String(S.target), 0, 0, tSize, matched ? GOOD : INK, 'center', 900);
+    ctx.restore();
+
+    // live sum chip
+    if (live) {
+      var chipW = Math.min(cardW * 0.46, 120 * hs);
+      var chipH = Math.max(22, 26 * hs);
+      var cxp = ix + cardW - chipW - 8;
+      var cyp = y + cardH - chipH - 8;
+      rr(cxp, cyp, chipW, chipH, chipH / 2);
+      ctx.fillStyle = matched ? 'rgba(125,255,178,0.22)' : (sum > S.target ? 'rgba(255,122,147,0.22)' : 'rgba(255,255,255,0.10)');
+      ctx.fill();
+      text((sum >= 0 ? '' : '') + sum + ' / ' + S.target, cxp + chipW / 2, cyp + chipH / 2, 12 * hs, matched ? GOOD : (sum > S.target ? BAD : INK), 'center', 800);
+    }
+
+    // level + combo
+    var ly = y + cardH + Math.max(10, 13 * hs);
+    if (ly + 14 * hs < r.y + r.h) {
+      text('LEVEL ' + S.level, ix, ly, 11 * hs, DIM, 'left', 800);
+      if (S.combo >= 2) text('CHAIN x' + S.combo, ix + iw, ly, 11 * hs, GOLD, 'right', 800);
+      else text(S.runSolved + ' solved', ix + iw, ly, 11 * hs, DIM, 'right', 800);
+    }
+
+    drawIconBtn(L.btnMute, 'mute', !S.muted);
+    if (S.screen === 'play') drawIconBtn(L.btnPause, 'pause', true);
+  }
+
+  function drawTile(c, r) {
+    var t = at(c, r);
+    if (!t) return;
+    var cell = L.cell;
+    var m = cell * 0.07;
+    var size = cell - m * 2;
+    var cc = cellCenter(c, r);
+    var selIndex = -1;
+    for (var i = 0; i < S.path.length; i++) if (S.path[i].c === c && S.path[i].r === r) { selIndex = i; break; }
+    var sel = selIndex >= 0;
+
+    var sc = t.s * (sel ? 1.08 : 1);
+    var skin = tileSkin(t.v);
+    var hinted = S.hint && S.hint.length && S.hint[0].c === c && S.hint[0].r === r;
+
+    ctx.save();
+    ctx.translate(cc.x, cc.y);
+    ctx.scale(sc, sc);
+
+    if (sel) {
+      ctx.shadowColor = (pathSum() === S.target) ? 'rgba(125,255,178,0.85)' : 'rgba(255,255,255,0.6)';
+      ctx.shadowBlur = cell * 0.4;
+    } else {
+      ctx.shadowColor = 'rgba(0,0,0,0.5)';
+      ctx.shadowBlur = cell * 0.12;
+      ctx.shadowOffsetY = cell * 0.04;
+    }
+
+    rr(-size / 2, -size / 2, size, size, size * 0.26);
+    var g = ctx.createLinearGradient(0, -size / 2, 0, size / 2);
+    g.addColorStop(0, skin.a);
+    g.addColorStop(1, skin.b);
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.shadowBlur = 0; ctx.shadowOffsetY = 0;
+
+    // glossy top
+    rr(-size / 2 + size * 0.1, -size / 2 + size * 0.09, size * 0.8, size * 0.3, size * 0.14);
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.fill();
+
+    if (sel) {
+      rr(-size / 2, -size / 2, size, size, size * 0.26);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(2, size * 0.055);
+      ctx.stroke();
+    } else if (hinted) {
+      var a = 0.35 + Math.sin(S.t * 6) * 0.3;
+      rr(-size / 2, -size / 2, size, size, size * 0.26);
+      ctx.strokeStyle = 'rgba(255,255,255,' + a.toFixed(3) + ')';
+      ctx.lineWidth = Math.max(2, size * 0.05);
+      ctx.stroke();
+    }
+
+    var label = t.v < 0 ? ('−' + Math.abs(t.v)) : String(t.v);
+    text(label, 0, size * 0.03, size * (t.v < 0 ? 0.42 : 0.5), skin.ink, 'center', 900);
+
+    if (sel) {
+      var bs = size * 0.26;
+      ctx.beginPath();
+      ctx.arc(size / 2 - bs * 0.55, -size / 2 + bs * 0.55, bs * 0.62, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(8,12,24,0.78)';
+      ctx.fill();
+      text(String(selIndex + 1), size / 2 - bs * 0.55, -size / 2 + bs * 0.6, bs * 0.78, INK, 'center', 800);
+    }
+
+    ctx.restore();
+  }
+
+  function drawPathLine() {
+    if (S.path.length < 2) return;
+    var matched = pathSum() === S.target;
+    var over = pathSum() > S.target;
+    var col = matched ? GOOD : (over ? BAD : 'rgba(255,255,255,0.85)');
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = col;
+    ctx.shadowColor = col;
+    ctx.shadowBlur = L.cell * 0.35;
+    ctx.lineWidth = Math.max(4, L.cell * 0.14);
+    ctx.beginPath();
+    for (var i = 0; i < S.path.length; i++) {
+      var p = cellCenter(S.path[i].c, S.path[i].r);
+      if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawBoard() {
+    // board backdrop
+    var pad = L.cell * 0.18;
+    rr(L.gx - pad, L.gy - pad, L.cell * COLS + pad * 2, L.cell * ROWS + pad * 2, L.cell * 0.3);
+    ctx.fillStyle = 'rgba(255,255,255,0.028)';
+    ctx.fill();
+
+    // clip only the top edge, so tiles dropping in stay hidden above the board
+    // while lifted / glowing tiles at the corners are never cut by a rounded corner
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(L.gx - L.cell * 0.9, L.gy, L.cell * COLS + L.cell * 1.8, L.cell * ROWS + L.cell * 0.9);
+    ctx.clip();
+
+    for (var r = 0; r < ROWS; r++) for (var c = 0; c < COLS; c++) {
+      if (!S.path.length) drawTile(c, r);
+    }
+    if (S.path.length) {
+      // unselected first, then path line, then selected on top
+      for (var r2 = 0; r2 < ROWS; r2++) for (var c2 = 0; c2 < COLS; c2++) {
+        var isSel = false;
+        for (var i = 0; i < S.path.length; i++) if (S.path[i].c === c2 && S.path[i].r === r2) { isSel = true; break; }
+        if (!isSel) drawTile(c2, r2);
+      }
+      drawPathLine();
+      for (var k = 0; k < S.path.length; k++) drawTile(S.path[k].c, S.path[k].r);
+    }
+
+    // clearing ghosts
+    for (var gi = 0; gi < S.ghosts.length; gi++) {
+      var gh = S.ghosts[gi];
+      var p = gh.t / 0.32;
+      ctx.save();
+      ctx.globalAlpha = 1 - p;
+      ctx.translate(gh.x, gh.y);
+      var sc = 1 + p * 0.9;
+      ctx.scale(sc, sc);
+      var sk = tileSkin(gh.v);
+      var sz = L.cell * 0.8;
+      rr(-sz / 2, -sz / 2, sz, sz, sz * 0.26);
+      ctx.fillStyle = sk.a;
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // keyboard cursor
+    if (kb.on && S.screen === 'play' && !S.paused) {
+      var cc = { x: L.gx + kb.c * L.cell + L.cell / 2, y: L.gy + kb.r * L.cell + L.cell / 2 };
+      var sz2 = L.cell * 0.92;
+      rr(cc.x - sz2 / 2, cc.y - sz2 / 2, sz2, sz2, sz2 * 0.26);
+      ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+      ctx.setLineDash([L.cell * 0.12, L.cell * 0.09]);
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < S.parts.length; i++) {
+      var p = S.parts[i];
+      ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawPops() {
+    for (var i = 0; i < S.pops.length; i++) {
+      var p = S.pops[i];
+      var a = 1 - clamp((p.t - 0.5) / 0.6, 0, 1);
+      ctx.save();
+      ctx.globalAlpha = a;
+      ctx.shadowColor = 'rgba(0,0,0,0.6)';
+      ctx.shadowBlur = 6;
+      text(p.str, p.x, p.y, p.size, p.color, 'center', 900);
+      ctx.restore();
+    }
+  }
+
+  function drawBanner() {
+    if (!S.banner) return;
+    var b = S.banner;
+    var a = b.t < 0.2 ? b.t / 0.2 : (b.t > 1.3 ? 1 - (b.t - 1.3) / 0.4 : 1);
+    var sc = b.t < 0.35 ? easeBack(clamp(b.t / 0.35, 0, 1)) : 1;
+    ctx.save();
+    ctx.globalAlpha = clamp(a, 0, 1);
+    ctx.translate(L.board.x + L.board.w / 2, L.board.y + L.board.h * 0.42);
+    ctx.scale(sc, sc);
+    ctx.shadowColor = 'rgba(0,0,0,0.65)';
+    ctx.shadowBlur = 18;
+    text(b.text, 0, 0, Math.min(L.board.w * 0.16, 56), INK, 'center', 900);
+    if (b.sub) text(b.sub, 0, Math.min(L.board.w * 0.11, 38), Math.min(L.board.w * 0.055, 17), DIM, 'center', 700);
+    ctx.restore();
+  }
+
+  function drawMiniDemo(cxIn, cy, cell) {
+    var vals = [2, 3, 4];
+    var step = cell * 1.18;
+    // the "= 9" label hangs off the right, so nudge the group left to keep it optically centred
+    var cx = cxIn - cell * 0.78;
+    var x0 = cx - step;
+    ctx.save();
+    ctx.strokeStyle = GOOD;
+    ctx.shadowColor = GOOD;
+    ctx.shadowBlur = 12;
+    ctx.lineWidth = Math.max(3, cell * 0.12);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x0, cy);
+    ctx.lineTo(x0 + step * 2, cy);
+    ctx.stroke();
+    ctx.restore();
+
+    for (var i = 0; i < 3; i++) {
+      var x = x0 + step * i;
+      var sk = tileSkin(vals[i]);
+      ctx.save();
+      ctx.shadowColor = 'rgba(0,0,0,0.5)';
+      ctx.shadowBlur = cell * 0.2;
+      rr(x - cell / 2, cy - cell / 2, cell, cell, cell * 0.26);
+      var g = ctx.createLinearGradient(0, cy - cell / 2, 0, cy + cell / 2);
+      g.addColorStop(0, sk.a); g.addColorStop(1, sk.b);
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.restore();
+      rr(x - cell / 2, cy - cell / 2, cell, cell, cell * 0.26);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = Math.max(2, cell * 0.05);
+      ctx.stroke();
+      text(String(vals[i]), x, cy, cell * 0.5, sk.ink, 'center', 900);
+    }
+    text('= 9', x0 + step * 3.05, cy, cell * 0.46, GOOD, 'left', 900);
+  }
+
+  function drawScrim(alpha) {
+    ctx.fillStyle = 'rgba(4,7,16,' + alpha + ')';
+    ctx.fillRect(0, 0, view.w, view.h);
+  }
+
+  function drawButton(cx, cy, w, h, label, size) {
+    var pulse = 1 + Math.sin(S.t * 3) * 0.015;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(pulse, pulse);
+    ctx.shadowColor = 'rgba(125,255,178,0.4)';
+    ctx.shadowBlur = 24;
+    rr(-w / 2, -h / 2, w, h, h / 2);
+    var g = ctx.createLinearGradient(0, -h / 2, 0, h / 2);
+    g.addColorStop(0, '#9dffc7');
+    g.addColorStop(1, '#3fd98c');
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    text(label, 0, 1, size, '#04210f', 'center', 900);
+    ctx.restore();
+  }
+
+  function drawMenu() {
+    drawScrim(0.9);
+    var W = view.w, H = view.h, cx = W / 2;
+    var u = Math.min(W, H);
+
+    var titleSz = Math.min(W * 0.145, H * 0.082, 60);
+    var subSz = Math.min(W * 0.040, u * 0.035, 15);
+    var lineSz = Math.min(W * 0.0355, u * 0.032, 13.5);
+    var demoCell = clamp(u * 0.093, 24, 46);
+    var bw = clamp(W * 0.6, 180, 300);
+    var bh = clamp(u * 0.115, 44, 60);
+    var lineH = lineSz * 1.75;
+    var gap = u * 0.055;
+
+    var lines = [
+      'Link neighbouring tiles to hit the target',
+      'Longer chains score more and buy more time',
+      'Minus tiles arrive at level 3 — use them to subtract'
+    ];
+
+    var blockH = titleSz + subSz * 2.1 + gap + demoCell * 1.1 + gap + lineH * lines.length + gap * 1.1 + bh + subSz * 1.9;
+    var y = Math.max(H * 0.1, (H - blockH) / 2) + titleSz * 0.5;
+
+    if (store.best > 0) {
+      text('BEST ' + store.best + '  ·  ' + store.solved + ' sums solved all time',
+        cx, y - titleSz * 0.78, Math.min(W * 0.033, 12), GOLD, 'center', 700);
+    }
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(125,255,178,0.4)';
+    ctx.shadowBlur = 26;
+    text('SUM LINK', cx, y, titleSz, INK, 'center', 900);
+    ctx.restore();
+
+    y += titleSz * 0.52 + subSz * 1.3;
+    text('mental math, one chain at a time', cx, y, subSz, DIM, 'center', 600);
+
+    y += gap + demoCell * 0.55;
+    drawMiniDemo(cx, y, demoCell);
+
+    y += demoCell * 0.55 + gap;
+    for (var i = 0; i < lines.length; i++) {
+      text(lines[i], cx, y + i * lineH, lineSz, 'rgba(234,241,255,0.7)', 'center', 600);
+    }
+
+    y += lineH * (lines.length - 1) + gap * 1.1 + bh * 0.5;
+    drawButton(cx, y, bw, bh, 'PLAY', bh * 0.36);
+
+    y += bh * 0.5 + subSz * 1.5;
+    text('tap anywhere to start', cx, Math.min(y, H - 12), Math.min(W * 0.032, 11.5), 'rgba(234,241,255,0.38)', 'center', 600);
+  }
+
+  function drawPaused() {
+    drawScrim(0.66);
+    var cx = view.w / 2, cy = view.h / 2;
+    text('PAUSED', cx, cy - 18, Math.min(view.w * 0.11, 44), INK, 'center', 900);
+    text('tap to resume', cx, cy + 22, Math.min(view.w * 0.04, 15), DIM, 'center', 600);
+  }
+
+  function drawOver() {
+    drawScrim(0.9);
+    var W = view.w, H = view.h, cx = W / 2;
+    var u = Math.min(W, H);
+    var isBest = S.score >= store.best && S.score > 0;
+
+    var titleSz = Math.min(W * 0.095, H * 0.052, 36);
+    var scoreSz = Math.min(W * 0.19, H * 0.105, 74);
+    var labelSz = Math.min(W * 0.037, u * 0.033, 13.5);
+    var rowSz = Math.min(W * 0.036, u * 0.032, 13);
+    var rowH = Math.min(u * 0.062, 28);
+    var bh = clamp(u * 0.115, 44, 60);
+    var bw = clamp(W * 0.6, 180, 300);
+    var gap = u * 0.05;
+
+    var stats = [
+      ['Sums solved', String(S.runSolved)],
+      ['Longest chain', S.longest + ' tiles'],
+      ['Best chain streak', '×' + S.bestCombo],
+      ['Level reached', String(S.level)]
+    ];
+
+    var blockH = titleSz + gap * 0.9 + scoreSz + labelSz * 2.4 + gap + stats.length * rowH + gap + bh;
+    var y = Math.max(H * 0.07, (H - blockH) / 2) + titleSz * 0.5;
+
+    text("TIME'S UP", cx, y, titleSz, INK, 'center', 900);
+
+    y += titleSz * 0.5 + gap * 0.9 + scoreSz * 0.5;
+    ctx.save();
+    ctx.shadowColor = 'rgba(255,211,110,0.38)';
+    ctx.shadowBlur = 24;
+    text(String(S.score), cx, y, scoreSz, GOLD, 'center', 900);
+    ctx.restore();
+
+    y += scoreSz * 0.5 + labelSz * 1.5;
+    text(isBest ? 'NEW BEST SCORE' : 'BEST ' + store.best, cx, y, labelSz, isBest ? GOOD : DIM, 'center', 800);
+
+    y += labelSz * 0.9 + gap + rowH * 0.5;
+    var boxW = clamp(W * 0.74, 200, 360);
+    for (var i = 0; i < stats.length; i++) {
+      var ry = y + i * rowH;
+      if (i % 2 === 0) {
+        rr(cx - boxW / 2, ry - rowH * 0.44, boxW, rowH * 0.88, 8);
+        ctx.fillStyle = 'rgba(255,255,255,0.045)';
+        ctx.fill();
+      }
+      text(stats[i][0], cx - boxW / 2 + 14, ry, rowSz, DIM, 'left', 600);
+      text(stats[i][1], cx + boxW / 2 - 14, ry, rowSz * 1.08, INK, 'right', 800);
+    }
+
+    y += (stats.length - 0.5) * rowH + gap + bh * 0.5;
+    ctx.save();
+    ctx.globalAlpha = clamp(S.overHold / 0.5, 0.25, 1);
+    drawButton(cx, Math.min(y, H - bh * 0.7), bw, bh, 'PLAY AGAIN', bh * 0.34);
+    ctx.restore();
+  }
+
+  function render() {
+    drawBackground();
+
+    var sx = 0, sy = 0;
+    if (S.shake > 0) {
+      var amp = S.shake * L.cell * 0.22;
+      sx = (Math.random() * 2 - 1) * amp;
+      sy = (Math.random() * 2 - 1) * amp;
+    }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+    drawHUD();
+    drawBoard();
+    drawParticles();
+    drawPops();
+    drawBanner();
+    ctx.restore();
+
+    if (S.flash > 0) {
+      ctx.save();
+      ctx.globalAlpha = S.flash * 0.3;
+      ctx.fillStyle = S.flashColor;
+      ctx.fillRect(0, 0, view.w, view.h);
+      ctx.restore();
+    }
+
+    if (S.screen === 'menu') drawMenu();
+    else if (S.screen === 'over') drawOver();
+    else if (S.paused) drawPaused();
+  }
+
+  /* ==========================================================
+     LOOP
+     ========================================================== */
+  var last = 0;
+  function frame(now) {
+    if (!last) last = now;
+    var dt = Math.min((now - last) / 1000, 0.05);
+    last = now;
+    update(dt);
+    render();
+    sdkFirstFrame();
+    requestAnimationFrame(frame);
+  }
+
+  /* ==========================================================
+     BOOT
+     ========================================================== */
+  resize();
+  buildGrid();
+  newTarget();
+  requestAnimationFrame(frame);
+  sdkGameReady();
+
+  // read-only state handle, handy when testing in a console
+  window.__sumlink = S;
+})();
+</script>
+</body>
+</html>
